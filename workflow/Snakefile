@@ -1,0 +1,187 @@
+# =====================================================================
+#  RegVarFlow
+#
+#  Functional annotation of non-coding / regulatory variants of human genes
+#  (GRCh38). Mitochondrial variants are not supported yet.
+#
+#   step 0  CSV -> VCF (if needed)
+#   step 1  gene, region, strand            (Ensembl VEP)
+#   step 2  regulatory region / TF site     (Ensembl VEP --regulatory)
+#   step 3  split: 3'UTR | regulatory non-3'UTR
+#   step 4  REF / ALT sequences (+-25 bp)   (Ensembl)
+#   3'UTR branch:
+#     step 5  PolymiRTS miRNA lookup
+#     step 6  miRNA binding REF vs ALT      (IntaRNA)   - variants with a PolymiRTS miRNA
+#     step 7  mRNA folding REF vs ALT       (RNAfold)   - variants without one
+#   regulatory branch:
+#     step 8  TF site created / disrupted / changed (FIMO + JASPAR 2026 + RegulomeDB)
+#   step 9  summary per sample
+#
+#  Run:  snakemake --use-conda --cores 4
+# =====================================================================
+configfile: "config/config.yaml"
+
+SAMPLES = list(config["samples"])
+SCRIPTS = f"{workflow.basedir}/scripts"
+RES = "resources"
+
+
+rule all:
+    input:
+        expand("results/{s}/summary.tsv", s=SAMPLES),
+        expand("results/{s}/3UTR_intarna.tsv", s=SAMPLES),
+        expand("results/{s}/3UTR_rnafold.tsv", s=SAMPLES),
+        expand("results/{s}/regulatory.supported.tsv", s=SAMPLES),
+
+
+# ---------------- shared databases (downloaded once) ----------------
+rule get_polymirts:
+    output: f"{RES}/polymirts/target_miRSNP_human.txt"
+    log:    "logs/resources/polymirts.log"
+    conda:  "envs/python.yaml"
+    shell:  "python {SCRIPTS}/get_resources.py polymirts {output} > {log} 2>&1"
+
+rule get_mirbase:
+    output:
+        f"{RES}/mirbase/mature.fa",
+        f"{RES}/mirbase/mature_v20.fa",
+        f"{RES}/mirbase/mature_v21.fa",
+    log:    "logs/resources/mirbase.log"
+    conda:  "envs/python.yaml"
+    shell:  "python {SCRIPTS}/get_resources.py mirbase {RES}/mirbase > {log} 2>&1"
+
+rule get_jaspar:
+    output: f"{RES}/jaspar/jaspar2026_human.meme"
+    log:    "logs/resources/jaspar.log"
+    conda:  "envs/python.yaml"
+    shell:  "python {SCRIPTS}/get_resources.py jaspar {RES}/jaspar > {log} 2>&1"
+
+
+# ---------------- step 0: input ----------------
+rule step0_input:
+    input:  lambda wc: config["samples"][wc.s]
+    output: "results/{s}/input.vcf"
+    log:    "logs/{s}/step0.log"
+    conda:  "envs/python.yaml"
+    shell:
+        """
+        case "{input}" in
+          *.csv)    python {SCRIPTS}/step0_csv_to_vcf.py {input} {output} > {log} 2>&1 ;;
+          *.vcf.gz) gzip -dc {input} > {output} 2> {log} ;;
+          *)        cp {input} {output} 2> {log} ;;
+        esac
+        """
+
+
+# ---------------- step 1: gene / region / strand ----------------
+rule step1_gene_regions:
+    input:  "results/{s}/input.vcf"
+    output: "results/{s}/step1.vcf", "results/{s}/step1.tsv"
+    params: prefix="results/{s}/step1", distance=config["step1"]["distance"]
+    log:    "logs/{s}/step1.log"
+    conda:  "envs/python.yaml"
+    shell:  "python {SCRIPTS}/step1_vep_gene_regions.py {input} {params.prefix} "
+            "--distance {params.distance} > {log} 2>&1"
+
+
+# ---------------- step 2: regulatory / TF annotation ----------------
+rule step2_regulatory:
+    input:  "results/{s}/step1.vcf"
+    output: "results/{s}/step2.vcf", "results/{s}/step2.tsv"
+    params: prefix="results/{s}/step2"
+    log:    "logs/{s}/step2.log"
+    conda:  "envs/python.yaml"
+    shell:  "python {SCRIPTS}/step2_vep_regulatory.py {input} {params.prefix} > {log} 2>&1"
+
+
+# ---------------- step 3: split ----------------
+rule step3_split:
+    input:  "results/{s}/step2.vcf"
+    output: utr3="results/{s}/3UTR.vcf", reg="results/{s}/regulatory.vcf"
+    log:    "logs/{s}/step3.log"
+    conda:  "envs/python.yaml"
+    shell:  "python {SCRIPTS}/step3_split_variants.py {input} {output.utr3} {output.reg} > {log} 2>&1"
+
+
+# ---------------- step 4: REF / ALT sequences ----------------
+rule step4_sequences:
+    input:  "results/{s}/{part}.vcf"
+    output: "results/{s}/{part}.fasta"
+    wildcard_constraints: part="3UTR|regulatory"
+    log:    "logs/{s}/step4_{part}.log"
+    conda:  "envs/python.yaml"
+    shell:  "python {SCRIPTS}/step4_ref_alt_fasta.py {input} {output} > {log} 2>&1"
+
+
+# ---------------- 3'UTR branch ----------------
+rule step5_polymirts:
+    input:  vcf="results/{s}/3UTR.vcf", db=rules.get_polymirts.output
+    output: "results/{s}/3UTR_polymirts.tsv"
+    log:    "logs/{s}/step5.log"
+    conda:  "envs/python.yaml"
+    shell:  "python {SCRIPTS}/step5_polymirts.py {input.vcf} {output} --db {input.db} > {log} 2>&1"
+
+rule step6_intarna:
+    input:
+        tsv="results/{s}/3UTR_polymirts.tsv",
+        fasta="results/{s}/3UTR.fasta",
+        mirbase=rules.get_mirbase.output,
+    output: "results/{s}/3UTR_intarna.tsv"
+    params:
+        thr=config["step6"]["threshold"],
+        args=config["step6"]["intarna_args"],
+    log:    "logs/{s}/step6.log"
+    conda:  "envs/intarna.yaml"
+    shell:
+        """
+        python {SCRIPTS}/step6_intarna_mirna.py {input.tsv} {input.fasta} {output} \
+            --mirbase-dir {RES}/mirbase --threshold {params.thr} \
+            --intarna-args="{params.args}" > {log} 2>&1
+        """
+
+rule step7_rnafold:
+    input:  tsv="results/{s}/3UTR_polymirts.tsv", fasta="results/{s}/3UTR.fasta"
+    output: "results/{s}/3UTR_rnafold.tsv"
+    params: thr=config["step7"]["threshold"], temp=config["step7"]["temperature"]
+    log:    "logs/{s}/step7.log"
+    conda:  "envs/viennarna.yaml"
+    shell:
+        """
+        python {SCRIPTS}/step7_rnafold_mfe.py {input.tsv} {input.fasta} {output} \
+            --threshold {params.thr} --temperature {params.temp} > {log} 2>&1
+        """
+
+
+# ---------------- regulatory branch ----------------
+rule step8_fimo_regulomedb:
+    input:
+        vcf="results/{s}/regulatory.vcf",
+        fasta="results/{s}/regulatory.fasta",
+        motifs=rules.get_jaspar.output,
+    output:
+        sup="results/{s}/regulatory.supported.tsv",
+        all="results/{s}/regulatory.all_changes.tsv",
+    params:
+        prefix="results/{s}/regulatory",
+        p=config["step8"]["pvalue"],
+        threads=config["step8"]["regulomedb_threads"],
+    log:    "logs/{s}/step8.log"
+    conda:  "envs/meme.yaml"
+    shell:
+        """
+        python {SCRIPTS}/step8_fimo_regulomedb.py {input.vcf} {input.fasta} {params.prefix} \
+            --thresh {params.p} --jaspar-dir {RES}/jaspar \
+            --cache {RES}/regulomedb_cache --threads {params.threads} > {log} 2>&1
+        """
+
+
+# ---------------- step 9: summary ----------------
+rule step9_summary:
+    input:
+        "results/{s}/step1.tsv", "results/{s}/step2.tsv",
+        "results/{s}/3UTR_polymirts.tsv", "results/{s}/3UTR_intarna.tsv",
+        "results/{s}/3UTR_rnafold.tsv", "results/{s}/regulatory.supported.tsv",
+    output: "results/{s}/summary.tsv"
+    log:    "logs/{s}/step9.log"
+    conda:  "envs/python.yaml"
+    shell:  "python {SCRIPTS}/step9_summary.py results/{wildcards.s} {wildcards.s} {output} > {log} 2>&1"

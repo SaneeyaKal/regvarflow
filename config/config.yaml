@@ -1,0 +1,29 @@
+# =====================================================================
+#  RegVarFlow - configuration
+#  Human (GRCh38) nuclear genes only. Mitochondrial variants are skipped.
+# =====================================================================
+
+# ---------- Inputs: one line per sample  (name: path) ----------
+# A .vcf / .vcf.gz (GRCh38), or a .csv with columns Chr, Pos, Ref, Alt
+# (optional: Gene, dbSNP ID, Gene Function, Exonic Function, Allele Frequency)
+samples:
+  EGFR_test: "test/EGFR_test.vcf"
+
+# ---------- Step 1: gene / region annotation (Ensembl VEP) ----------
+step1:
+  distance: 5000          # bp around a gene counted as upstream / downstream
+
+# ---------- Step 6: miRNA binding (IntaRNA) ----------
+step6:
+  threshold: 1.0          # kcal/mol change needed to call stronger / weaker binding
+  intarna_args: "--seedQRange=2-8 --seedBP=6 --qAcc=N"
+
+# ---------- Step 7: mRNA folding (RNAfold) ----------
+step7:
+  threshold: 1.0          # kcal/mol MFE change needed to call more / less stable
+  temperature: 37
+
+# ---------- Step 8: TF binding (FIMO + JASPAR 2026 + RegulomeDB) ----------
+step8:
+  pvalue: 1.0e-4          # FIMO p-value threshold
+  regulomedb_threads: 4   # parallel RegulomeDB queries

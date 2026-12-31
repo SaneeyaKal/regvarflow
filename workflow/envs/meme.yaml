@@ -1,0 +1,10 @@
+name: varreg-meme
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.12
+  - requests
+  - certifi>=2026.11.20
+  - meme=5.5.9

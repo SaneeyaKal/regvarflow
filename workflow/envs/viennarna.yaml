@@ -1,0 +1,8 @@
+name: varreg-viennarna
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.12
+  - viennarna=2.8.0
